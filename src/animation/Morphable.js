@@ -109,11 +109,19 @@ export default class Morphable {
 
     let result = new this._type(value)
     if (this._type === Color) {
-      result = this._to
-        ? result[this._to[4]]()
-        : this._from
-          ? result[this._from[4]]()
-          : result
+      if (this._to) {
+        result = result[this._to[4]]()
+      } else if (this._from) {
+        // An explicit OKLab destination defines the blending space: move the
+        // stored from-endpoint into oklab instead of folding the oklab target
+        // back into the from space. All other space pairs keep the historical
+        // behaviour of converting the target to the from space.
+        if (result.space === 'oklab' && this._from[4] !== 'oklab') {
+          this._from = new Color(this._from).oklab().toArray()
+        } else {
+          result = result[this._from[4]]()
+        }
+      }
     }
 
     if (this._type === ObjectBag) {

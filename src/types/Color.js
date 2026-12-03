@@ -21,6 +21,61 @@ function componentHex(component) {
   return hex.length === 1 ? '0' + hex : hex
 }
 
+// OKLab conversion math (Björn Ottosson's OKLab). The forward LMS matrix and
+// the inverse matrix used by oklabToRgb are kept as a consistent pair so the
+// round trip lands back on the same sRGB hex.
+function srgbToLinear(component) {
+  const c = component / 255
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+}
+
+function linearToSrgb(component) {
+  return component <= 0.0031308
+    ? 12.92 * component
+    : 1.055 * Math.pow(component, 1 / 2.4) - 0.055
+}
+
+function rgbToOklab(r, g, b) {
+  // Linearize the sRGB components
+  const rL = srgbToLinear(r)
+  const gL = srgbToLinear(g)
+  const bL = srgbToLinear(b)
+
+  // Linear sRGB to the LMS cone response
+  const l = 0.4122214708 * rL + 0.5363325363 * gL + 0.0514459929 * bL
+  const m = 0.2119034982 * rL + 0.6806995451 * gL + 0.1073969566 * bL
+  const s = 0.0883024619 * rL + 0.2817188376 * gL + 0.6299787005 * bL
+
+  // Cube-root the LMS values and apply the LMS to OKLab matrix
+  const l_ = Math.cbrt(l)
+  const m_ = Math.cbrt(m)
+  const s_ = Math.cbrt(s)
+
+  return [
+    0.2104542553 * l_ + 0.793617785 * m_ - 0.0040720468 * s_,
+    1.9779984951 * l_ - 2.428592205 * m_ + 0.4505937099 * s_,
+    0.0259040371 * l_ + 0.7827717662 * m_ - 0.808675766 * s_
+  ]
+}
+
+function oklabToRgb(l, a, b) {
+  // OKLab to cube-rooted LMS
+  const l_ = l + 0.3963377774 * a + 0.2158037573 * b
+  const m_ = l - 0.1055613458 * a - 0.0638541728 * b
+  const s_ = l - 0.0894841775 * a - 1.291485548 * b
+
+  // Cube back to linear LMS and apply the inverse LMS to linear sRGB matrix
+  const lm = l_ ** 3
+  const mm = m_ ** 3
+  const sm = s_ ** 3
+
+  const rU = 4.0767416613 * lm - 3.3077115904 * mm + 0.2309699287 * sm
+  const gU = -1.2684380041 * lm + 2.6097574007 * mm - 0.3413193963 * sm
+  const bU = -0.0041960865 * lm - 0.7034186145 * mm + 1.7076147009 * sm
+
+  return [255 * linearToSrgb(rU), 255 * linearToSrgb(gU), 255 * linearToSrgb(bU)]
+}
+
 function is(object, space) {
   for (let i = space.length; i--;) {
     if (object[space[i]] == null) {
@@ -37,13 +92,15 @@ function getParameters(a, b) {
       ? { _a: a.x, _b: a.y, _c: a.z, _d: 0, space: 'xyz' }
       : is(a, 'hsl')
         ? { _a: a.h, _b: a.s, _c: a.l, _d: 0, space: 'hsl' }
-        : is(a, 'lab')
-          ? { _a: a.l, _b: a.a, _c: a.b, _d: 0, space: 'lab' }
-          : is(a, 'lch')
-            ? { _a: a.l, _b: a.c, _c: a.h, _d: 0, space: 'lch' }
-            : is(a, 'cmyk')
-              ? { _a: a.c, _b: a.m, _c: a.y, _d: a.k, space: 'cmyk' }
-              : { _a: 0, _b: 0, _c: 0, space: 'rgb' }
+        : a.space === 'oklab'
+          ? { _a: a.l, _b: a.a, _c: a.b, _d: 0, space: 'oklab' }
+          : is(a, 'lab')
+            ? { _a: a.l, _b: a.a, _c: a.b, _d: 0, space: 'lab' }
+            : is(a, 'lch')
+              ? { _a: a.l, _b: a.c, _c: a.h, _d: 0, space: 'lch' }
+              : is(a, 'cmyk')
+                ? { _a: a.c, _b: a.m, _c: a.y, _d: a.k, space: 'cmyk' }
+                : { _a: 0, _b: 0, _c: 0, space: 'rgb' }
 
   params.space = b || params.space
   return params
@@ -254,13 +311,15 @@ export default class Color {
           ? { x: _a, y: _b, z: _c }
           : this.space === 'hsl'
             ? { h: _a, s: _b, l: _c }
-            : this.space === 'lab'
+            : this.space === 'oklab'
               ? { l: _a, a: _b, b: _c }
-              : this.space === 'lch'
-                ? { l: _a, c: _b, h: _c }
-                : this.space === 'cmyk'
-                  ? { c: _a, m: _b, y: _c, k: _d }
-                  : {}
+              : this.space === 'lab'
+                ? { l: _a, a: _b, b: _c }
+                : this.space === 'lch'
+                  ? { l: _a, c: _b, h: _c }
+                  : this.space === 'cmyk'
+                    ? { c: _a, m: _b, y: _c, k: _d }
+                    : {}
     Object.assign(this, components)
   }
 
@@ -294,6 +353,17 @@ export default class Color {
     const color = new Color(l, c, h, 'lch')
     return color
   }
+
+  oklab() {
+    // Get the rgb values for the current color (this converts from any of the
+    // supported spaces first) and turn them into OKLab components
+    const { _a: r, _b: g, _c: b } = this.rgb()
+    const [l, a, bOk] = rgbToOklab(r, g, b)
+
+    // Construct and return a new color in the oklab space
+    const color = new Color(l, a, bOk, 'oklab')
+    return color
+  }
   /*
   Conversion Methods
   */
@@ -301,6 +371,13 @@ export default class Color {
   rgb() {
     if (this.space === 'rgb') {
       return this
+    } else if (this.space === 'oklab') {
+      // Convert the oklab components to unbounded sRGB values
+      const [r, g, b] = oklabToRgb(this.l, this.a, this.b)
+
+      // Make and return the color
+      const color = new Color(r, g, b)
+      return color
     } else if (cieSpace(this.space)) {
       // Convert to the xyz color space
       let { x, y, z } = this
